@@ -1,6 +1,7 @@
 #include "ewr/generator.h"
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 
 #ifdef _WIN32
@@ -13,14 +14,96 @@ using json = nlohmann::json;
 
 namespace ewr {
 
+    namespace {
+
+        // Newest "schema_version" this build understands.
+        constexpr int kMaxSchemaVersion = 4;
+
+        bool IsValidDatabaseFile(const char* path)
+        {
+            std::ifstream f(path);
+            if (!f.is_open())
+                return false;
+            try
+            {
+                json j;
+                f >> j;
+                if (!j.is_object() || j.empty())
+                    return false;
+
+                if (j.contains("schema_version"))
+                {
+                    // Versioned layout: { schema_version, models, specs, ... }
+                    return j["schema_version"].is_number_integer()
+                        && j["schema_version"].get<int>() <= kMaxSchemaVersion
+                        && j.contains("models") && j["models"].is_object()
+                        && j.contains("specs") && j["specs"].is_object();
+                }
+
+                // Legacy flat layout: { "<model>": { rkey, wkey, ... }, ... }
+                for (auto& [key, val] : j.items())
+                    if (!val.is_object())
+                        return false;
+                return true;
+            }
+            catch (const json::exception&)
+            {
+                return false;
+            }
+        }
+
+        // Fills a model from an object holding rkey/wkey and either the legacy
+        // addresses/reset arrays or the v4 pad_groups list. Returns false when
+        // the entry has nothing to write.
+        bool FillModel(const json& src, DbPrinterModel& model)
+        {
+            model.rkey = src.value("rkey", 0);
+            model.wkey = src.value("wkey", "");
+
+            if (src.contains("pad_groups") && src["pad_groups"].is_array())
+            {
+                for (const auto& g : src["pad_groups"])
+                {
+                    if (!g.contains("addresses") || !g["addresses"].is_array())
+                        continue;
+                    size_t before = model.addresses.size();
+                    for (const auto& addr : g["addresses"])
+                        model.addresses.push_back(addr.get<uint16_t>());
+                    if (g.contains("reset") && g["reset"].is_array())
+                        for (const auto& rst : g["reset"])
+                            model.reset_values.push_back(rst.get<uint8_t>());
+                    while (model.reset_values.size() < before + (model.addresses.size() - before))
+                        model.reset_values.push_back(0x00);
+                }
+            }
+            else
+            {
+                if (src.contains("addresses") && src["addresses"].is_array())
+                    for (const auto& addr : src["addresses"])
+                        model.addresses.push_back(addr.get<uint16_t>());
+                if (src.contains("reset") && src["reset"].is_array())
+                    for (const auto& rst : src["reset"])
+                        model.reset_values.push_back(rst.get<uint8_t>());
+            }
+
+            while (model.reset_values.size() < model.addresses.size())
+                model.reset_values.push_back(0x00);
+
+            return !model.addresses.empty();
+        }
+
+    } // anonymous namespace
+
     bool UniversalGenerator::SyncDatabaseOTA()
     {
         const char* url = "https://raw.githubusercontent.com/RxNaison/Epson-Waste-Reset/main/database.json";
-        const char* dest = "database.json";
+        const char* dest = "database.json.tmp";
+        const char* final_dest = "database.json";
+        bool ok = false;
 
 #ifdef _WIN32
         HRESULT res = URLDownloadToFileA(NULL, url, dest, 0, NULL);
-        return (res == S_OK);
+        ok = (res == S_OK);
 #else
         CURL* curl = curl_easy_init();
         if (curl)
@@ -32,10 +115,21 @@ namespace ewr {
             CURLcode res = curl_easy_perform(curl);
             curl_easy_cleanup(curl);
             fclose(fp);
-            return (res == CURLE_OK);
+            ok = (res == CURLE_OK);
         }
-        return false;
 #endif
+        // Replace the cached database only if the download parses as a
+        // format we understand, so a bad or newer-than-supported upstream
+        // file cannot clobber a working cache.
+        std::error_code ec;
+        if (ok && IsValidDatabaseFile(dest))
+        {
+            std::filesystem::remove(final_dest, ec);
+            std::filesystem::rename(dest, final_dest, ec);
+            return !ec;
+        }
+        std::filesystem::remove(dest, ec);
+        return false;
     }
 
     bool UniversalGenerator::LoadDatabase(const std::string& filepath)
@@ -48,29 +142,68 @@ namespace ewr {
         {
             json j;
             file >> j;
+            database.clear();
+
+            if (j.contains("schema_version"))
+            {
+                if (!j["schema_version"].is_number_integer()
+                    || j["schema_version"].get<int>() > kMaxSchemaVersion)
+                {
+                    std::cerr << "[!] Database schema is newer than this build supports; update EWR." << std::endl;
+                    return false;
+                }
+
+                const json empty = json::object();
+                const json& specs = j.contains("specs") ? j["specs"] : empty;
+
+                for (auto& [name, m] : j.at("models").items())
+                {
+                    if (!m.is_object())
+                        continue;
+
+                    const json* src = &m;
+                    if (m.contains("spec") && m["spec"].is_string())
+                    {
+                        auto it = specs.find(m["spec"].get<std::string>());
+                        if (it == specs.end())
+                            continue;
+                        src = &*it;
+                    }
+
+                    DbPrinterModel model;
+                    model.name = name;
+                    if (!FillModel(*src, model))
+                        continue;
+
+                    // Alias names (e.g. "L87X") share the same payload.
+                    if (m.contains("aliases") && m["aliases"].is_array())
+                    {
+                        for (const auto& al : m["aliases"])
+                        {
+                            if (!al.is_string())
+                                continue;
+                            std::string an = al.get<std::string>();
+                            if (an.empty() || an == name || j["models"].contains(an))
+                                continue;
+                            DbPrinterModel copy = model;
+                            copy.name = an;
+                            database.emplace(an, std::move(copy));
+                        }
+                    }
+                    database[name] = std::move(model);
+                }
+                return true;
+            }
 
             for (auto& [key, val] : j.items())
             {
+                if (!val.is_object())
+                    continue; // metadata keys
+
                 DbPrinterModel model;
                 model.name = key;
-                model.rkey = val.value("rkey", 0);
-                model.wkey = val.value("wkey", "");
-
-                if (val.contains("addresses") && val["addresses"].is_array())
-                {
-                    for (auto& addr : val["addresses"])
-                        model.addresses.push_back(addr.get<uint16_t>());
-                }
-
-                if (val.contains("reset") && val["reset"].is_array())
-                {
-                    for (auto& rst : val["reset"])
-                        model.reset_values.push_back(rst.get<uint8_t>());
-                }
-
-                while (model.reset_values.size() < model.addresses.size())
-                    model.reset_values.push_back(0x00);
-
+                if (!FillModel(val, model))
+                    continue;
                 database[key] = std::move(model);
             }
             return true;

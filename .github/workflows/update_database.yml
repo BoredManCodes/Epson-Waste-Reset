@@ -15,13 +15,18 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Run Conversion Script
-        run: python scripts/update_db.py
+      - name: Fetch upstream database
+        run: |
+          curl -fsSL -o database.new.json https://raw.githubusercontent.com/RxNaison/Epson-Waste-Reset/main/database.json
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("database.new.json"))
+          ok = (isinstance(d.get("schema_version"), int) and d["schema_version"] <= 4
+                and isinstance(d.get("models"), dict) and len(d["models"]) > 1000
+                and isinstance(d.get("specs"), dict))
+          sys.exit(0 if ok else "upstream database failed validation; keeping current file")
+          PY
+          mv database.new.json database.json
 
       - name: Commit and Push
         run: |
